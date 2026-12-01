@@ -76,6 +76,55 @@ public class MermaidParserTests
         Assert.Equal("End Here", diagram.Nodes["B"].Label.Text);
     }
 
+    [Theory]
+    [InlineData("flowchart LR\n  A --> B --> C")]
+    [InlineData("graph LR\n  A --> B --> C")]
+    [InlineData("flowchart LR\n  A -->|yes| B --> C")]
+    [InlineData("flowchart LR\n  A --- B -.-> C")]
+    [InlineData("flowchart LR\n  A[Plan] ==> B{Review} --> C[Release]")]
+    public void Parse_ChainedFlowchartEdges_RejectsWithOneEdgePerLineDiagnostic(string text)
+    {
+        var ex = Assert.Throws<DiagramParseException>(() => _parser.Parse(text));
+
+        Assert.Contains("one edge per line", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("flowchart LR\n  A --> B\n  B --> C")]
+    [InlineData("graph LR\n  A --> B\n  B --> C")]
+    public void Parse_SeparateFlowchartEdges_ProducesThreeNodesAndTwoEdges(string text)
+    {
+        var diagram = _parser.Parse(text);
+
+        Assert.Equal(3, diagram.Nodes.Count);
+        Assert.Equal(2, diagram.Edges.Count);
+        Assert.Contains(diagram.Edges, e => e.SourceId == "A" && e.TargetId == "B");
+        Assert.Contains(diagram.Edges, e => e.SourceId == "B" && e.TargetId == "C");
+    }
+
+    [Fact]
+    public void Parse_EdgeLabelContainingOperatorText_KeepsOneEdgeWithItsLabel()
+    {
+        var diagram = _parser.Parse("flowchart LR\n  A -->|a --> b| B");
+
+        var edge = Assert.Single(diagram.Edges);
+        Assert.Equal("A", edge.SourceId);
+        Assert.Equal("B", edge.TargetId);
+        Assert.Equal("a --> b", edge.Label!.Text);
+        Assert.Equal(2, diagram.Nodes.Count);
+    }
+
+    [Fact]
+    public void Parse_QuotedNodeLabelContainingOperatorText_IsNotSplit()
+    {
+        var diagram = _parser.Parse("flowchart LR\n  A[\"x --> y\"] --> B");
+
+        var edge = Assert.Single(diagram.Edges);
+        Assert.Equal("A", edge.SourceId);
+        Assert.Equal("B", edge.TargetId);
+        Assert.Equal("x --> y", diagram.Nodes["A"].Label.Text);
+    }
+
     [Fact]
     public void Parse_FlowchartNodeWithIconDirective_SetsIconRefAndTrimsLabel()
     {

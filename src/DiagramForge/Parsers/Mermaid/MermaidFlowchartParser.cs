@@ -102,12 +102,97 @@ internal sealed class MermaidFlowchartParser : IMermaidDiagramParser
         return LayoutDirection.TopToBottom;
     }
 
+    /// <summary>
+    /// Finds edge operators outside quoted strings, bracketed node labels and edge label pipes.
+    /// Rejects a second edge on one line: a chain such as <c>A --> B --> C</c> cannot be represented
+    /// faithfully and must be written as one edge per line.
+    /// </summary>
+    private static (string? op, int index) FindSingleEdgeOperator(string line)
+    {
+        string? firstOp = null;
+        int firstIndex = -1;
+        int depth = 0;
+        bool inQuote = false;
+
+        for (int i = 0; i < line.Length;)
+        {
+            char c = line[i];
+            if (c == '"')
+            {
+                inQuote = !inQuote;
+                i++;
+                continue;
+            }
+
+            if (inQuote)
+            {
+                i++;
+                continue;
+            }
+
+            if (c is '[' or '(' or '{')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+
+            if (c is ']' or ')' or '}')
+            {
+                if (depth > 0) depth--;
+                i++;
+                continue;
+            }
+
+            if (depth == 0)
+            {
+                string? op = MatchEdgeOperatorAt(line, i);
+                if (op is not null)
+                {
+                    if (firstOp is not null)
+                        throw new DiagramParseException(
+                            "Chained flowchart edges on one line (for example 'A --> B --> C') are not supported. Write one edge per line, such as 'A --> B' and 'B --> C'.");
+
+                    firstOp = op;
+                    firstIndex = i;
+                    i += op.Length;
+
+                    // Skip an edge label |...| so operator-like text inside it is not treated as an edge.
+                    int j = i;
+                    while (j < line.Length && char.IsWhiteSpace(line[j])) j++;
+                    if (j < line.Length && line[j] == '|')
+                    {
+                        int close = line.IndexOf('|', j + 1);
+                        i = close < 0 ? line.Length : close + 1;
+                    }
+
+                    continue;
+                }
+            }
+
+            i++;
+        }
+
+        return (firstOp, firstIndex);
+    }
+
+    private static string? MatchEdgeOperatorAt(string line, int index)
+    {
+        foreach (var op in MermaidEdgeSyntax.Operators)
+        {
+            if (string.CompareOrdinal(line, index, op, 0, op.Length) == 0)
+                return op;
+        }
+
+        return null;
+    }
+
     private static void ParseLine(
         string line,
         IDiagramSemanticModelBuilder builder,
         Func<string, string, Node> getOrCreate)
     {
-        var (matchedOp, opIndex) = MermaidEdgeSyntax.FindOperator(line);
+        var (matchedOp, opIndex) = FindSingleEdgeOperator(line);
 
         if (matchedOp is not null)
         {
