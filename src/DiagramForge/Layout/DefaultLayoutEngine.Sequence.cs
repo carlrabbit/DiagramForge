@@ -77,6 +77,28 @@ public sealed partial class DefaultLayoutEngine
 
         double firstMessageY = pad + headingOffset + participantStripHeight + vGap / 2;
         double messageRowHeight = vGap;
+        double halfRow = messageRowHeight / 2;
+
+        // Reserve a separate header slot at each combined-fragment start. Match
+        // AppendSequenceCfBlock's tab height and AppendEdge's label font/baseline.
+        double cfTabFontSize = theme.FontSize * 0.80;
+        double cfTabHeight = cfTabFontSize + 10;
+        const double cfHeaderGap = 6;
+        double cfHeaderAdvance = cfTabHeight + cfHeaderGap
+            + Math.Max(0, theme.FontSize * 0.85 + 4 - halfRow);
+
+        var cfGroups = diagram.Groups
+            .Where(g => g.Metadata.TryGetValue("sequence:cfGroup", out var value) && value is true
+                && TryGetMetadataInt(g.Metadata, "sequence:cfStartIndex", out _)
+                && TryGetMetadataInt(g.Metadata, "sequence:cfEndIndex", out _))
+            // Parser IDs follow opening order, so outer headers precede inner ones
+            // when multiple fragments start at the same sequence index.
+            .OrderBy(g => g.Id, StringComparer.Ordinal)
+            .ToList();
+        var cfStarts = cfGroups.ToLookup(g => Convert.ToInt32(g.Metadata["sequence:cfStartIndex"],
+            System.Globalization.CultureInfo.InvariantCulture));
+        var cfEnds = cfGroups.ToLookup(g => Convert.ToInt32(g.Metadata["sequence:cfEndIndex"],
+            System.Globalization.CultureInfo.InvariantCulture));
 
         if (hasAutonumber)
             diagram.Metadata["sequence:autonumberBadgeX"] = pad + autonumberExtraLeft / 2;
@@ -108,8 +130,21 @@ public sealed partial class DefaultLayoutEngine
         // orderedEdges collects only edges for the canvas-width and rect-band passes below.
         var orderedEdges = new List<Edge>(diagram.Edges.Count);
         double runY = firstMessageY;
-        foreach (var (_, isSelf, edge, noteGroup) in sequenceItems)
+        bool previousWasNote = false;
+        foreach (var (sequenceIdx, isSelf, edge, noteGroup) in sequenceItems)
         {
+            var startingGroups = cfStarts[sequenceIdx];
+            // Notes can occupy their entire row, unlike centered message arrows.
+            // Keep a following region header below the preceding note.
+            if (previousWasNote && startingGroups.Any())
+                runY += halfRow;
+
+            foreach (var group in startingGroups)
+            {
+                group.Y = runY - halfRow;
+                runY += cfHeaderAdvance;
+            }
+
             if (edge != null)
             {
                 edge.Metadata["sequence:messageY"] = runY;
@@ -137,6 +172,14 @@ public sealed partial class DefaultLayoutEngine
                 double preNoteHeight = ComputeNoteBoxHeight(noteGroup.Label.Text, theme);
                 runY += Math.Max(messageRowHeight, preNoteHeight);
             }
+
+            // Close at the end of the actual last item, including self-message
+            // rows and notes. Enclosing fragments include nested header slots.
+            double itemBottom = runY - (noteGroup != null ? 0 : halfRow);
+            foreach (var group in cfEnds[sequenceIdx])
+                group.Height = itemBottom - group.Y;
+
+            previousWasNote = noteGroup != null;
         }
 
         double canvasHeight = runY + pad;
@@ -172,10 +215,9 @@ public sealed partial class DefaultLayoutEngine
         // Position note groups now that participant positions and sequence Y values are final.
         LayoutSequenceNotes(diagram, messageRowHeight, theme, ref canvasWidth);
 
-        // Position rect-band and CF-block groups now that message Y coordinates are final.
-        // Both kinds share the same index-range → Y-range logic.
-        // CF groups also determine the minimum canvas width needed for their keyword tab.
-        double cfTabFontSize = theme.FontSize * 0.80;
+        // CF blocks already have their vertical bounds from the sequence pass.
+        // Rect bands retain their message-based geometry. Both span the canvas;
+        // CF tabs may increase the minimum canvas width.
         foreach (var group in diagram.Groups)
         {
             bool isRect = group.Metadata.TryGetValue("sequence:rectGroup", out var isRectObj) && isRectObj is true;
@@ -183,17 +225,30 @@ public sealed partial class DefaultLayoutEngine
             if (!isRect && !isCf)
                 continue;
 
-            string startKey = isRect ? "sequence:rectStartIndex" : "sequence:cfStartIndex";
-            string endKey   = isRect ? "sequence:rectEndIndex"   : "sequence:cfEndIndex";
+            if (isCf)
+            {
+                group.X = 0;
+                group.Width = canvasWidth;
+                if (group.Metadata.TryGetValue("sequence:cfKind", out var cfKindObj)
+                    && cfKindObj is string cfKind)
+                {
+                    string tabText = string.IsNullOrEmpty(group.Label.Text)
+                        ? cfKind
+                        : cfKind + " [" + group.Label.Text + "]";
+                    double tabWidth = EstimateTextWidth(tabText, cfTabFontSize) + 16;
+                    if (tabWidth + pad > canvasWidth)
+                        canvasWidth = tabWidth + pad;
+                }
+                continue;
+            }
 
-            if (!group.Metadata.TryGetValue(startKey, out var startIdxObj)
-                || !group.Metadata.TryGetValue(endKey, out var endIdxObj))
+            if (!group.Metadata.TryGetValue("sequence:rectStartIndex", out var startIdxObj)
+                || !group.Metadata.TryGetValue("sequence:rectEndIndex", out var endIdxObj))
                 continue;
 
             int startIdx = Convert.ToInt32(startIdxObj, System.Globalization.CultureInfo.InvariantCulture);
             int endIdx   = Convert.ToInt32(endIdxObj,   System.Globalization.CultureInfo.InvariantCulture);
 
-            double halfRow    = messageRowHeight / 2;
             double bandTop    = double.MaxValue;
             double bandBottom = double.MinValue;
 
@@ -227,17 +282,6 @@ public sealed partial class DefaultLayoutEngine
             group.Width  = canvasWidth;
             group.Height = bandBottom - bandTop + halfRow;
 
-            // For CF blocks: make sure the tab label fits within the canvas.
-            if (isCf && group.Metadata.TryGetValue("sequence:cfKind", out var cfKindObj)
-                && cfKindObj is string cfKind)
-            {
-                string tabText = string.IsNullOrEmpty(group.Label.Text)
-                    ? cfKind
-                    : cfKind + " [" + group.Label.Text + "]";
-                double tabWidth = EstimateTextWidth(tabText, cfTabFontSize) + 16;
-                if (tabWidth + pad > canvasWidth)
-                    canvasWidth = tabWidth + pad;
-            }
         }
 
         // Back-fill any CF/rect group widths that were set to a narrower canvasWidth
