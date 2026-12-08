@@ -15,9 +15,9 @@ internal static class SvgStructureWriter
         => AppendEdge(sb, edge, source, target, theme, hints, EdgeRenderPass.Underlay);
 
     internal static void AppendEdge(StringBuilder sb, Edge edge, Node source, Node target, Theme theme, LayoutHints hints, EdgeRenderPass renderPass)
-        => AppendEdge(sb, edge, source, target, theme, hints, renderPass, labelBoxes: null);
+        => AppendEdge(sb, edge, source, target, theme, hints, renderPass, labels: null);
 
-    internal static void AppendEdge(StringBuilder sb, Edge edge, Node source, Node target, Theme theme, LayoutHints hints, EdgeRenderPass renderPass, List<EdgeLabelBox>? labelBoxes)
+    internal static void AppendEdge(StringBuilder sb, Edge edge, Node source, Node target, Theme theme, LayoutHints hints, EdgeRenderPass renderPass, EdgeLabelPlacement? labels)
     {
         double sourceCenterX = source.X + source.Width / 2;
         double sourceCenterY = source.Y + source.Height / 2;
@@ -196,6 +196,18 @@ internal static class SvgStructureWriter
                 break;
         }
 
+        // A corridor-planned transition leaves the source's right side, runs on its outer lane and
+        // re-enters the target's right side, so it never routes straight through an intervening state.
+        if (labels is not null && labels.Corridors.TryGetValue(edge, out var corridor))
+        {
+            double startX = source.X + source.Width;
+            double endX = target.X + target.Width;
+            pathData = $"M {SvgRenderSupport.F(startX)},{SvgRenderSupport.F(sourceCenterY)} L {SvgRenderSupport.F(corridor.X)},{SvgRenderSupport.F(sourceCenterY)} L {SvgRenderSupport.F(corridor.X)},{SvgRenderSupport.F(targetCenterY)} L {SvgRenderSupport.F(endX)},{SvgRenderSupport.F(targetCenterY)}";
+            double corridorLabelWidth = edge.Label is null ? 0 : SvgRenderSupport.EstimateTextWidth(edge.Label.Text, theme.FontSize * 0.85);
+            labelX = corridor.X + 4 + corridorLabelWidth / 2;
+            labelY = (sourceCenterY + targetCenterY) / 2 - 4;
+        }
+
         if (isSelfMessage)
         {
             const double SelfMessageLoopCornerRadius = 8;
@@ -291,17 +303,47 @@ internal static class SvgStructureWriter
         {
             double labelFontSize = theme.FontSize * 0.85;
             double labelWidth = SvgRenderSupport.EstimateTextWidth(edge.Label.Text, labelFontSize);
-            labelBoxes?.Add(new EdgeLabelBox(
-                labelX - labelWidth / 2,
-                labelY - labelFontSize,
-                labelX + labelWidth / 2,
-                labelY + labelFontSize * 0.3));
+            // A placement pass may have moved this label off its routed midpoint.
+            if (labels is not null && labels.Anchors.TryGetValue(edge, out var anchor))
+            {
+                labelX = anchor.X;
+                labelY = anchor.Y;
+            }
+
+            labels?.Measured.Add(new EdgeLabelMeasurement(edge, labelX, labelY, EdgeLabelBox.Around(labelX, labelY, labelWidth, labelFontSize)));
             sb.AppendLine($"""  <text x="{SvgRenderSupport.F(labelX)}" y="{SvgRenderSupport.F(labelY)}" text-anchor="middle" font-family="{SvgRenderSupport.Escape(theme.FontFamily)}" font-size="{SvgRenderSupport.F(labelFontSize)}" fill="{SvgRenderSupport.Escape(theme.SubtleTextColor)}" font-style="italic">{SvgRenderSupport.Escape(edge.Label.Text)}</text>""");
         }
     }
 
-    /// <summary>Estimated painted extent of an edge label, in diagram coordinates.</summary>
-    internal readonly record struct EdgeLabelBox(double Left, double Top, double Right, double Bottom);
+    /// <summary>Estimated painted extent of a text box, in diagram coordinates.</summary>
+    internal readonly record struct EdgeLabelBox(double Left, double Top, double Right, double Bottom)
+    {
+        /// <summary>The box of a label centred horizontally on <paramref name="x"/> with its baseline at <paramref name="y"/>.</summary>
+        internal static EdgeLabelBox Around(double x, double y, double width, double fontSize)
+            => new(x - width / 2, y - fontSize, x + width / 2, y + fontSize * 0.3);
+
+        internal bool Overlaps(EdgeLabelBox other, double epsilon = 0.5)
+            => Left < other.Right - epsilon && Right > other.Left + epsilon
+            && Top < other.Bottom - epsilon && Bottom > other.Top + epsilon;
+    }
+
+    /// <summary>One measured edge label: its position and painted box before and after placement.</summary>
+    internal readonly record struct EdgeLabelMeasurement(Edge Edge, double X, double Y, EdgeLabelBox Box);
+
+    /// <summary>
+    /// Carries label placement and corridor routing between passes. The measuring pass records each
+    /// label's routed position; the placement step writes chosen anchors; the final pass renders at those
+    /// anchors. Corridor lanes route a transition on an outer vertical lane instead of its straight path.
+    /// </summary>
+    internal sealed class EdgeLabelPlacement
+    {
+        public Dictionary<Edge, (double X, double Y)> Anchors { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public List<EdgeLabelMeasurement> Measured { get; } = [];
+
+        /// <summary>Outer lane x and the vertical span it covers, per corridor-routed transition.</summary>
+        public Dictionary<Edge, (double X, double Top, double Bottom)> Corridors { get; } = new(ReferenceEqualityComparer.Instance);
+    }
 
     private static (double X, double Y) ComputeEndLabelPosition(double x, double y, double otherX, double otherY, bool isSource)
     {

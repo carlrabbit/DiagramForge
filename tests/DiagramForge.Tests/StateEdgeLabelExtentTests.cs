@@ -43,6 +43,17 @@ public class StateEdgeLabelExtentTests
     }
 
     [Fact]
+    public void Render_StateTransitionsCrossingIntermediateStates_UseOuterCorridorLanes()
+    {
+        string svg = new DiagramRenderer().Render(StateSource, new Theme());
+
+        // Three transitions in this fixture have a straight path blocked by an intervening state, so each is
+        // routed as source side -> outer lane -> target side (an orthogonal path of exactly three segments).
+        var corridorPaths = Regex.Matches(svg, @"<path d=""M [\d.]+,[\d.]+ L [\d.]+,[\d.]+ L [\d.]+,[\d.]+ L [\d.]+,[\d.]+""");
+        Assert.Equal(3, corridorPaths.Count);
+    }
+
+    [Fact]
     public void Render_DiagramWithoutOverflowingLabels_KeepsCanvasUnchanged()
     {
         string svg = new DiagramRenderer().Render("flowchart LR\n  A --> B");

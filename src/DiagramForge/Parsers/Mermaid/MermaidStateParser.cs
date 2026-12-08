@@ -9,6 +9,9 @@ internal sealed class MermaidStateParser : IMermaidDiagramParser
     internal const string StartNodeId = "__start__";
     internal const string EndNodeId = "__end__";
 
+    /// <summary>Edge metadata marking a state transition eligible for corridor routing.</summary>
+    internal const string StateCorridorMetadataKey = "state:corridor";
+
     public bool CanParse(MermaidDiagramKind kind) => kind == MermaidDiagramKind.StateDiagram;
 
     public Diagram Parse(MermaidDocument document)
@@ -85,6 +88,9 @@ internal sealed class MermaidStateParser : IMermaidDiagramParser
 
             edge.LineStyle = MermaidEdgeSyntax.LineStyleFor(matchedOp);
             edge.ArrowHead = MermaidEdgeSyntax.ArrowHeadFor(matchedOp);
+            // Transitions may be routed through an outer corridor when the straight path would cross
+            // an intervening state (see SvgRenderer corridor planning).
+            edge.Metadata[StateCorridorMetadataKey] = true;
 
             builder.AddEdge(edge);
             return;

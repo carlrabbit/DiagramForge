@@ -22,10 +22,16 @@ public sealed class SvgRenderer : ISvgRenderer
         double width = ComputeWidth(diagram, theme);
         double height = ComputeHeight(diagram, theme);
 
-        // Edge labels are positioned from routed geometry that the node extents do not cover.
-        // Measure their painted boxes first so the canvas contains them and nothing is clipped.
+        // Edge labels are placed from routed geometry before serialization: labels that would sit on
+        // a node or another label move to the nearest free slot, and the canvas then contains the
+        // final painted label boxes so nothing is clipped.
+        // Scoped to state diagrams: other kinds keep their existing geometry and canvas sizing.
+        var routePlan = new SvgStructureWriter.EdgeLabelPlacement();
+        var (labelPlacement, labelBoxes) = IsStateDiagram(diagram)
+            ? PlanAndPlaceStateLabels(diagram, theme, routePlan)
+            : (routePlan, new List<SvgStructureWriter.EdgeLabelBox>());
         var (canvasWidth, canvasHeight, originX, originY) =
-            ExpandCanvasForLabels(width, height, CollectEdgeLabelBoxes(diagram, theme), theme.DiagramPadding);
+            ExpandCanvasForLabels(width, height, labelBoxes, theme.DiagramPadding);
         width = canvasWidth;
         height = canvasHeight;
 
@@ -172,7 +178,8 @@ public sealed class SvgRenderer : ISvgRenderer
                 || !diagram.Nodes.TryGetValue(edge.TargetId, out var target))
                 continue;
 
-            SvgStructureWriter.AppendEdge(sb, edge, source, target, theme, diagram.LayoutHints);
+            SvgStructureWriter.AppendEdge(sb, edge, source, target, theme, diagram.LayoutHints,
+                SvgStructureWriter.EdgeRenderPass.Underlay, labelPlacement);
         }
 
         // Sequence-diagram autonumber badges: numbered circles rendered over arrows but under nodes.
@@ -196,7 +203,8 @@ public sealed class SvgRenderer : ISvgRenderer
                 || !diagram.Nodes.TryGetValue(edge.TargetId, out var target))
                 continue;
 
-            SvgStructureWriter.AppendEdge(sb, edge, source, target, theme, diagram.LayoutHints, SvgStructureWriter.EdgeRenderPass.Overlay);
+            SvgStructureWriter.AppendEdge(sb, edge, source, target, theme, diagram.LayoutHints,
+                SvgStructureWriter.EdgeRenderPass.Overlay, labelPlacement);
         }
 
         if (translateBody)
@@ -206,17 +214,34 @@ public sealed class SvgRenderer : ISvgRenderer
         return sb.ToString();
     }
 
-    /// <summary>
-    /// Dry-runs edge routing (without emitting markup) to collect the painted label boxes.
-    /// Uses the same endpoint resolution as the render passes so the boxes match the output.
-    /// </summary>
-    private static List<SvgStructureWriter.EdgeLabelBox> CollectEdgeLabelBoxes(Diagram diagram, Theme theme)
-    {
-        var boxes = new List<SvgStructureWriter.EdgeLabelBox>();
-        if (diagram.Edges.Count == 0)
-            return boxes;
+    /// <summary>Candidate slots searched in order (nearest first) when a label collides.</summary>
+    private const int LabelSearchVerticalSteps = 6;
+    private const int LabelSearchHorizontalSteps = 3;
 
+    /// <summary>
+    /// Measures every edge label from its routed position, then moves each label that would overlap a
+    /// node or an earlier-placed label to the nearest free slot inside a bounded grid. Labels with no
+    /// free slot keep their routed position. Returns the anchors for the render passes and the final
+    /// painted label boxes used for canvas sizing.
+    /// </summary>
+    private static (SvgStructureWriter.EdgeLabelPlacement Placement, List<SvgStructureWriter.EdgeLabelBox> Boxes) PlanAndPlaceStateLabels(
+        Diagram diagram, Theme theme, SvgStructureWriter.EdgeLabelPlacement plan)
+    {
+        PlanCorridorRoutes(diagram, plan, theme.DiagramPadding);
+        return PlaceEdgeLabels(diagram, theme, plan);
+    }
+
+    private static (SvgStructureWriter.EdgeLabelPlacement Placement, List<SvgStructureWriter.EdgeLabelBox> Boxes) PlaceEdgeLabels(
+        Diagram diagram, Theme theme, SvgStructureWriter.EdgeLabelPlacement placement)
+    {
+        var finalBoxes = new List<SvgStructureWriter.EdgeLabelBox>();
+        if (diagram.Edges.Count == 0)
+            return (placement, finalBoxes);
+
+        // Dry-run both passes without emitting markup; overlay passes may repeat an underlay label.
+        // Anchors are still empty here, so the dry run measures routed (default) positions.
         var scratch = new StringBuilder();
+        var measuredPlacement = placement;
         foreach (var renderPass in new[] { SvgStructureWriter.EdgeRenderPass.Underlay, SvgStructureWriter.EdgeRenderPass.Overlay })
         {
             foreach (var edge in diagram.Edges)
@@ -227,12 +252,243 @@ public sealed class SvgRenderer : ISvgRenderer
                     || !diagram.Nodes.TryGetValue(edge.TargetId, out var target))
                     continue;
 
-                SvgStructureWriter.AppendEdge(scratch, edge, source, target, theme, diagram.LayoutHints, renderPass, boxes);
+                SvgStructureWriter.AppendEdge(scratch, edge, source, target, theme, diagram.LayoutHints, renderPass, measuredPlacement);
                 scratch.Clear();
             }
         }
 
-        return boxes;
+        // Obstacles: node boxes, each corridor lane, and each direct state transition's own connector
+        // strip (so a label never sits on the line it names). Placed labels join the list as they are fixed.
+        var occupied = diagram.Nodes.Values
+            .Select(node => new SvgStructureWriter.EdgeLabelBox(node.X, node.Y, node.X + node.Width, node.Y + node.Height))
+            .ToList();
+        foreach (var corridor in placement.Corridors.Values)
+            occupied.Add(new SvgStructureWriter.EdgeLabelBox(corridor.X - 1, corridor.Top, corridor.X + 1, corridor.Bottom));
+
+        var connectorStrips = new Dictionary<Edge, (SvgStructureWriter.EdgeLabelBox Box, bool Vertical)>(ReferenceEqualityComparer.Instance);
+        foreach (var edge in diagram.Edges)
+        {
+            if (placement.Corridors.ContainsKey(edge) || !IsCorridorCandidate(edge))
+                continue;
+            if (!diagram.Nodes.TryGetValue(edge.SourceId, out var source)
+                || !diagram.Nodes.TryGetValue(edge.TargetId, out var target))
+                continue;
+
+            var strip = ConnectorStrip(source, target);
+            if (strip is not null)
+            {
+                connectorStrips[edge] = strip.Value;
+                occupied.Add(strip.Value.Box);
+            }
+        }
+
+        var seen = new HashSet<Edge>(ReferenceEqualityComparer.Instance);
+        double fontSize = theme.FontSize * 0.85;
+        foreach (var measurement in measuredPlacement.Measured)
+        {
+            if (!seen.Add(measurement.Edge))
+                continue;
+
+            var box = measurement.Box;
+            if (Overlapping(box, occupied))
+            {
+                double width = box.Right - box.Left;
+                foreach (var (dx, dy) in LabelCandidates(measurement, width, connectorStrips, fontSize))
+                {
+                    var candidate = SvgStructureWriter.EdgeLabelBox.Around(
+                        measurement.X + dx, measurement.Y + dy, width, fontSize);
+                    if (Overlapping(candidate, occupied))
+                        continue;
+
+                    placement.Anchors[measurement.Edge] = (measurement.X + dx, measurement.Y + dy);
+                    box = candidate;
+                    break;
+                }
+            }
+
+            occupied.Add(box);
+            finalBoxes.Add(box);
+        }
+
+        // Corridor lanes are painted geometry too: a zero-width box at each lane keeps the canvas
+        // extended past the lane (with padding) and spans the lane's vertical run.
+        foreach (var corridor in placement.Corridors.Values)
+            finalBoxes.Add(new SvgStructureWriter.EdgeLabelBox(corridor.X, corridor.Top, corridor.X, corridor.Bottom));
+
+        return (placement, finalBoxes);
+    }
+
+    /// <summary>Distance between adjacent corridor lanes, so parallel or reverse transitions stay separate.</summary>
+    private const double CorridorLaneSpacing = 14;
+
+    /// <summary>Gap kept between a label and the connector segment it sits beside.</summary>
+    private const double LabelSegmentGap = 6;
+
+    /// <summary>
+    /// The state-diagram label and corridor pass runs only for state diagrams, so other diagram kinds keep
+    /// their existing geometry and canvas sizing byte for byte.
+    /// </summary>
+    private static bool IsStateDiagram(Diagram diagram) =>
+        diagram.Edges.Any(IsCorridorCandidate);
+
+    private static bool IsCorridorCandidate(Edge edge) =>
+        edge.Metadata.TryGetValue(Parsers.Mermaid.MermaidStateParser.StateCorridorMetadataKey, out var marked) && marked is true;
+
+    /// <summary>
+    /// The thin box covering a direct connector between two nodes' facing sides, with its orientation.
+    /// Null when the nodes touch or overlap, leaving no gap for a connector.
+    /// </summary>
+    private static (SvgStructureWriter.EdgeLabelBox Box, bool Vertical)? ConnectorStrip(Node source, Node target)
+    {
+        double sourceCenterX = source.X + source.Width / 2;
+        double sourceCenterY = source.Y + source.Height / 2;
+        double targetCenterX = target.X + target.Width / 2;
+        double targetCenterY = target.Y + target.Height / 2;
+        double dx = targetCenterX - sourceCenterX;
+        double dy = targetCenterY - sourceCenterY;
+
+        if (Math.Abs(dy) >= Math.Abs(dx))
+        {
+            double gapTop = dy >= 0 ? source.Y + source.Height : target.Y + target.Height;
+            double gapBottom = dy >= 0 ? target.Y : source.Y;
+            if (gapBottom <= gapTop)
+                return null;
+
+            double x = (sourceCenterX + targetCenterX) / 2;
+            return (new SvgStructureWriter.EdgeLabelBox(x - 1, gapTop, x + 1, gapBottom), true);
+        }
+        else
+        {
+            double gapLeft = dx >= 0 ? source.X + source.Width : target.X + target.Width;
+            double gapRight = dx >= 0 ? target.X : source.X;
+            if (gapRight <= gapLeft)
+                return null;
+
+            double y = (sourceCenterY + targetCenterY) / 2;
+            return (new SvgStructureWriter.EdgeLabelBox(gapLeft, y - 1, gapRight, y + 1), false);
+        }
+    }
+
+    /// <summary>
+    /// Label offsets to try in order. A label on a vertical connector first moves beside its segment (right,
+    /// then left), which is the readable placement for an adjacent transition; then the bounded grid follows.
+    /// </summary>
+    private static IEnumerable<(double Dx, double Dy)> LabelCandidates(
+        SvgStructureWriter.EdgeLabelMeasurement measurement,
+        double width,
+        Dictionary<Edge, (SvgStructureWriter.EdgeLabelBox Box, bool Vertical)> strips,
+        double fontSize)
+    {
+        if (strips.TryGetValue(measurement.Edge, out var strip) && strip.Vertical)
+        {
+            double stripX = (strip.Box.Left + strip.Box.Right) / 2;
+            yield return (stripX + LabelSegmentGap + width / 2 - measurement.X, 0);
+            yield return (stripX - LabelSegmentGap - width / 2 - measurement.X, 0);
+        }
+
+        foreach (var offset in CandidateOffsets(fontSize))
+            yield return offset;
+    }
+
+    /// <summary>
+    /// Assigns an outer lane to each state transition whose straight centre-to-centre path crosses an
+    /// intervening node. Lanes sit to the right of every node, one per blocked transition, in edge order.
+    /// Only transitions marked by the state parser are considered; other diagram kinds keep their routing.
+    /// </summary>
+    private static void PlanCorridorRoutes(Diagram diagram, SvgStructureWriter.EdgeLabelPlacement plan, double padding)
+    {
+        if (diagram.Nodes.Count == 0)
+            return;
+
+        double laneBase = diagram.Nodes.Values.Max(n => n.X + n.Width) + padding;
+        int lane = 0;
+        foreach (var edge in diagram.Edges)
+        {
+            if (!edge.Metadata.TryGetValue(Parsers.Mermaid.MermaidStateParser.StateCorridorMetadataKey, out var marked) || marked is not true)
+                continue;
+            if (!diagram.Nodes.TryGetValue(edge.SourceId, out var source)
+                || !diagram.Nodes.TryGetValue(edge.TargetId, out var target)
+                || ReferenceEquals(source, target))
+                continue;
+
+            if (!SegmentCrossesOtherNode(diagram, source, target))
+                continue;
+
+            double laneX = laneBase + lane * CorridorLaneSpacing;
+            double sourceCenterY = source.Y + source.Height / 2;
+            double targetCenterY = target.Y + target.Height / 2;
+            plan.Corridors[edge] = (laneX, Math.Min(sourceCenterY, targetCenterY), Math.Max(sourceCenterY, targetCenterY));
+            lane++;
+        }
+    }
+
+    /// <summary>True when the straight segment between two node centres passes strictly inside another node.</summary>
+    private static bool SegmentCrossesOtherNode(Diagram diagram, Node source, Node target)
+    {
+        double x1 = source.X + source.Width / 2;
+        double y1 = source.Y + source.Height / 2;
+        double x2 = target.X + target.Width / 2;
+        double y2 = target.Y + target.Height / 2;
+        const int samples = 64;
+        const double inset = 2;
+
+        foreach (var other in diagram.Nodes.Values)
+        {
+            if (ReferenceEquals(other, source) || ReferenceEquals(other, target))
+                continue;
+
+            double left = other.X + inset;
+            double right = other.X + other.Width - inset;
+            double top = other.Y + inset;
+            double bottom = other.Y + other.Height - inset;
+            for (int i = 1; i < samples; i++)
+            {
+                double t = i / (double)samples;
+                double x = x1 + (x2 - x1) * t;
+                double y = y1 + (y2 - y1) * t;
+                if (x > left && x < right && y > top && y < bottom)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool Overlapping(SvgStructureWriter.EdgeLabelBox box, List<SvgStructureWriter.EdgeLabelBox> others)
+    {
+        foreach (var other in others)
+        {
+            if (box.Overlaps(other))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Bounded, deterministic slot offsets: vertical moves cost one unit per step and horizontal moves
+    /// cost half a unit, so a label prefers to slide along its edge before moving sideways.
+    /// </summary>
+    private static IEnumerable<(double Dx, double Dy)> CandidateOffsets(double fontSize)
+    {
+        double stepY = fontSize * 1.25;
+        double stepX = fontSize * 2;
+        var offsets = new List<(double Dx, double Dy, double Cost)>();
+        for (int v = -LabelSearchVerticalSteps; v <= LabelSearchVerticalSteps; v++)
+        {
+            for (int h = -LabelSearchHorizontalSteps; h <= LabelSearchHorizontalSteps; h++)
+            {
+                if (v == 0 && h == 0)
+                    continue;
+                offsets.Add((h * stepX, v * stepY, Math.Abs(v) + Math.Abs(h) * 0.5));
+            }
+        }
+
+        return offsets
+            .OrderBy(o => o.Cost)
+            .ThenBy(o => o.Dy)
+            .ThenBy(o => o.Dx)
+            .Select(o => (o.Dx, o.Dy));
     }
 
     /// <summary>
