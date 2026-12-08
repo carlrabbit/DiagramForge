@@ -22,6 +22,13 @@ public sealed class SvgRenderer : ISvgRenderer
         double width = ComputeWidth(diagram, theme);
         double height = ComputeHeight(diagram, theme);
 
+        // Edge labels are positioned from routed geometry that the node extents do not cover.
+        // Measure their painted boxes first so the canvas contains them and nothing is clipped.
+        var (canvasWidth, canvasHeight, originX, originY) =
+            ExpandCanvasForLabels(width, height, CollectEdgeLabelBoxes(diagram, theme), theme.DiagramPadding);
+        width = canvasWidth;
+        height = canvasHeight;
+
         var sb = new StringBuilder();
 
         // SVG root — use F() for all numeric attributes to guarantee invariant-culture output
@@ -70,6 +77,12 @@ public sealed class SvgRenderer : ISvgRenderer
                 : theme.DiagramPadding - 4;
             sb.AppendLine($"""  <text x="{SvgRenderSupport.F(width / 2)}" y="{SvgRenderSupport.F(subtitleY)}" text-anchor="middle" font-family="{SvgRenderSupport.Escape(theme.FontFamily)}" font-size="{SvgRenderSupport.F(subtitleFontSize)}" fill="{SvgRenderSupport.Escape(theme.SubtleTextColor)}">{SvgRenderSupport.Escape(diagram.Subtitle)}</text>""");
         }
+
+        // Body geometry is shifted when labels extend above or left of the node origin.
+        // The title and subtitle stay in canvas coordinates above the shifted body.
+        bool translateBody = originX != 0 || originY != 0;
+        if (translateBody)
+            sb.AppendLine($"""  <g data-label-extent="shift" transform="translate({SvgRenderSupport.F(originX)},{SvgRenderSupport.F(originY)})">""");
 
         // Groups (render behind nodes). Parents render first so nested child groups
         // sit on top of the parent fill instead of being washed out by it.
@@ -186,8 +199,70 @@ public sealed class SvgRenderer : ISvgRenderer
             SvgStructureWriter.AppendEdge(sb, edge, source, target, theme, diagram.LayoutHints, SvgStructureWriter.EdgeRenderPass.Overlay);
         }
 
+        if (translateBody)
+            sb.AppendLine("  </g>");
+
         sb.AppendLine("</svg>");
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Dry-runs edge routing (without emitting markup) to collect the painted label boxes.
+    /// Uses the same endpoint resolution as the render passes so the boxes match the output.
+    /// </summary>
+    private static List<SvgStructureWriter.EdgeLabelBox> CollectEdgeLabelBoxes(Diagram diagram, Theme theme)
+    {
+        var boxes = new List<SvgStructureWriter.EdgeLabelBox>();
+        if (diagram.Edges.Count == 0)
+            return boxes;
+
+        var scratch = new StringBuilder();
+        foreach (var renderPass in new[] { SvgStructureWriter.EdgeRenderPass.Underlay, SvgStructureWriter.EdgeRenderPass.Overlay })
+        {
+            foreach (var edge in diagram.Edges)
+            {
+                if (edge.Metadata.TryGetValue("wireframe:containment", out var isContainment) && isContainment is true)
+                    continue;
+                if (!diagram.Nodes.TryGetValue(edge.SourceId, out var source)
+                    || !diagram.Nodes.TryGetValue(edge.TargetId, out var target))
+                    continue;
+
+                SvgStructureWriter.AppendEdge(scratch, edge, source, target, theme, diagram.LayoutHints, renderPass, boxes);
+                scratch.Clear();
+            }
+        }
+
+        return boxes;
+    }
+
+    /// <summary>
+    /// Grows the canvas so every label box lies inside it with <paramref name="padding"/> margin.
+    /// Labels left of or above the origin shift the body by a positive origin offset.
+    /// Canvases whose labels already fit are returned unchanged.
+    /// </summary>
+    private static (double Width, double Height, double OriginX, double OriginY) ExpandCanvasForLabels(
+        double width, double height, IReadOnlyList<SvgStructureWriter.EdgeLabelBox> boxes, double padding)
+    {
+        if (boxes.Count == 0)
+            return (width, height, 0, 0);
+
+        double minX = boxes.Min(b => b.Left);
+        double maxX = boxes.Max(b => b.Right);
+        double minY = boxes.Min(b => b.Top);
+        double maxY = boxes.Max(b => b.Bottom);
+
+        double originX = minX < 0 ? padding - minX : 0;
+        double originY = minY < 0 ? padding - minY : 0;
+
+        double newWidth = width + originX;
+        if (maxX + originX > newWidth)
+            newWidth = maxX + originX + padding;
+
+        double newHeight = height + originY;
+        if (maxY + originY > newHeight)
+            newHeight = maxY + originY + padding;
+
+        return (newWidth, newHeight, originX, originY);
     }
 
     // ── Dimension helpers ─────────────────────────────────────────────────────

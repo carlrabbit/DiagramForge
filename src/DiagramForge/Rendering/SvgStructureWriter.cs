@@ -15,6 +15,9 @@ internal static class SvgStructureWriter
         => AppendEdge(sb, edge, source, target, theme, hints, EdgeRenderPass.Underlay);
 
     internal static void AppendEdge(StringBuilder sb, Edge edge, Node source, Node target, Theme theme, LayoutHints hints, EdgeRenderPass renderPass)
+        => AppendEdge(sb, edge, source, target, theme, hints, renderPass, labelBoxes: null);
+
+    internal static void AppendEdge(StringBuilder sb, Edge edge, Node source, Node target, Theme theme, LayoutHints hints, EdgeRenderPass renderPass, List<EdgeLabelBox>? labelBoxes)
     {
         double sourceCenterX = source.X + source.Width / 2;
         double sourceCenterY = source.Y + source.Height / 2;
@@ -286,9 +289,19 @@ internal static class SvgStructureWriter
 
         if (edge.Label is not null && !string.IsNullOrWhiteSpace(edge.Label.Text))
         {
-            sb.AppendLine($"""  <text x="{SvgRenderSupport.F(labelX)}" y="{SvgRenderSupport.F(labelY)}" text-anchor="middle" font-family="{SvgRenderSupport.Escape(theme.FontFamily)}" font-size="{SvgRenderSupport.F(theme.FontSize * 0.85)}" fill="{SvgRenderSupport.Escape(theme.SubtleTextColor)}" font-style="italic">{SvgRenderSupport.Escape(edge.Label.Text)}</text>""");
+            double labelFontSize = theme.FontSize * 0.85;
+            double labelWidth = SvgRenderSupport.EstimateTextWidth(edge.Label.Text, labelFontSize);
+            labelBoxes?.Add(new EdgeLabelBox(
+                labelX - labelWidth / 2,
+                labelY - labelFontSize,
+                labelX + labelWidth / 2,
+                labelY + labelFontSize * 0.3));
+            sb.AppendLine($"""  <text x="{SvgRenderSupport.F(labelX)}" y="{SvgRenderSupport.F(labelY)}" text-anchor="middle" font-family="{SvgRenderSupport.Escape(theme.FontFamily)}" font-size="{SvgRenderSupport.F(labelFontSize)}" fill="{SvgRenderSupport.Escape(theme.SubtleTextColor)}" font-style="italic">{SvgRenderSupport.Escape(edge.Label.Text)}</text>""");
         }
     }
+
+    /// <summary>Estimated painted extent of an edge label, in diagram coordinates.</summary>
+    internal readonly record struct EdgeLabelBox(double Left, double Top, double Right, double Bottom);
 
     private static (double X, double Y) ComputeEndLabelPosition(double x, double y, double otherX, double otherY, bool isSource)
     {
