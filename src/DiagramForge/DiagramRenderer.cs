@@ -208,7 +208,18 @@ public sealed class DiagramRenderer
 
         ResolveIcons(diagram);
         _layoutEngine.Layout(diagram, effectiveTheme);
-        return _svgRenderer.Render(diagram, effectiveTheme);
+        string svg = _svgRenderer.Render(diagram, effectiveTheme);
+
+        // State-label collisions that no bounded placement could clear are reported truthfully, once each.
+        if (WarningHandler is not null
+            && diagram.Metadata.TryGetValue(SvgRenderer.UnresolvedStateLabelsMetadataKey, out var unresolved)
+            && unresolved is List<string> messages)
+        {
+            foreach (var message in messages)
+                WarningHandler(message);
+        }
+
+        return svg;
     }
 
     /// <summary>

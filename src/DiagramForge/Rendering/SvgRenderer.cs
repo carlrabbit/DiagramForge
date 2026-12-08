@@ -283,6 +283,7 @@ public sealed class SvgRenderer : ISvgRenderer
         }
 
         var seen = new HashSet<Edge>(ReferenceEqualityComparer.Instance);
+        var unresolved = new List<string>();
         double fontSize = theme.FontSize * 0.85;
         foreach (var measurement in measuredPlacement.Measured)
         {
@@ -292,6 +293,7 @@ public sealed class SvgRenderer : ISvgRenderer
             var box = measurement.Box;
             if (Overlapping(box, occupied))
             {
+                bool moved = false;
                 double width = box.Right - box.Left;
                 foreach (var (dx, dy) in LabelCandidates(measurement, width, connectorStrips, fontSize))
                 {
@@ -302,13 +304,21 @@ public sealed class SvgRenderer : ISvgRenderer
 
                     placement.Anchors[measurement.Edge] = (measurement.X + dx, measurement.Y + dy);
                     box = candidate;
+                    moved = true;
                     break;
                 }
+
+                if (!moved)
+                    unresolved.Add(DescribeUnresolvedLabel(measurement.Edge));
             }
 
             occupied.Add(box);
             finalBoxes.Add(box);
         }
+
+        // Forwarded once per render by DiagramRenderer; the overlay pass never repeats an edge here.
+        if (unresolved.Count > 0)
+            diagram.Metadata[UnresolvedStateLabelsMetadataKey] = unresolved;
 
         // Corridor lanes are painted geometry too: a zero-width box at each lane keeps the canvas
         // extended past the lane (with padding) and spans the lane's vertical run.
@@ -323,6 +333,14 @@ public sealed class SvgRenderer : ISvgRenderer
 
     /// <summary>Gap kept between a label and the connector segment it sits beside.</summary>
     private const double LabelSegmentGap = 6;
+
+    /// <summary>Diagram metadata key holding warning messages for state labels with no collision-free slot.</summary>
+    internal const string UnresolvedStateLabelsMetadataKey = "state:unresolvedLabelWarnings";
+
+    private static string DescribeUnresolvedLabel(Edge edge) =>
+        $"Warning: State transition '{edge.SourceId} --> {edge.TargetId}'" +
+        (edge.Label is null ? string.Empty : $" label '{edge.Label.Text}'") +
+        " overlaps another element; no collision-free position was found within the bounded search.";
 
     /// <summary>
     /// The state-diagram label and corridor pass runs only for state diagrams, so other diagram kinds keep
